@@ -4,6 +4,8 @@ Horse racing Google Sheet job (UK + Ireland), run on a schedule by GitHub Action
 Source: irishracing.com (Probable SP before the race, official SP + finishing order after).
 
 What it does each run
+  0. Checks the website lets this runner in (if it answers HTTP 403 the run stops fast and says so
+     on the DASHBOARD, and nothing in your sheet is changed or wrongly settled).
   1. Settles any PENDING bets in BET_TRACKER using results pages (position + SP).
   2. Scrapes ALL UK/IRE meetings for the target day (today, or tomorrow after 22:00 Dublin).
   3. Logs a price snapshot, then works out market movers against earlier snapshots.
@@ -20,6 +22,8 @@ Environment variables
   GOOGLE_CREDS    full service-account JSON (or put credentials.json next to this file)
   SHEET_NAME      exact spreadsheet title, default "Horse Racing Model"
   REGION          all | ire | gb          (default all)
+  SCRAPE_PROXY    optional proxy URL (for example http://user:pass@host:port). Only needed if the website
+                  blocks GitHub's servers even with the browser-style requests. Leave empty normally.
   MIN_VALUE_EDGE  default 0.02
   MAX_BETS        max bets in BETS_TO_PLACE, default 12
   MAX_PER_MEETING max bets from one meeting, default 3
@@ -61,6 +65,11 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+try:                                            # browser-impersonating HTTP client (pip install curl_cffi)
+    from curl_cffi import requests as cffi_requests
+except Exception:                               # not installed: the plain requests client is used instead
+    cffi_requests = None
+
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
@@ -82,6 +91,7 @@ MAX_FIELD = int(os.environ.get("MAX_FIELD") or 12)
 # 1 = BETS_TO_PLACE only backs horses that one of YOUR bookmakers is pricing; 0 (default) falls back to the
 # market (median) price when they are not on the odds page, so the tab is not left empty.
 REQUIRE_MY_BOOK = (os.environ.get("REQUIRE_MY_BOOK") or "0") == "1"
+SCRAPE_PROXY = (os.environ.get("SCRAPE_PROXY") or "").strip()
 FUNNEL = {}                        # stage label -> how many top-rated horses got that far (shown on DASHBOARD)
 FUNNEL_STAGES = ["1 top-rated horse in each race",
                  "2 model win chance >= MIN_WIN_PROB",
@@ -258,12 +268,37 @@ def to_float(x, default=None):
 # ----------------------------------------------------------------------------
 # HTTP + parsing
 # ----------------------------------------------------------------------------
-SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
-    "Accept-Language": "en-GB,en;q=0.9",
-})
+BLOCK = {"tripped": False, "streak": 0, "ok": 0, "n403": 0}   # tracks whether the site is refusing us
+BLOCK_AFTER = 4                    # this many refusals in a row, with no success yet, stops all fetching
+
+
+def make_session():
+    """A browser-like HTTP session. Prefers curl_cffi (looks like real Chrome, which gets past many
+    bot checks); falls back to plain requests with browser-style headers."""
+    proxies = {"http": SCRAPE_PROXY, "https": SCRAPE_PROXY} if SCRAPE_PROXY else None
+    if cffi_requests is not None:
+        try:
+            s = cffi_requests.Session(impersonate="chrome")
+            s.headers.update({"Accept-Language": "en-GB,en;q=0.9"})
+            if proxies:
+                s.proxies = proxies
+            return s, "curl_cffi (Chrome impersonation)"
+        except Exception as ex:
+            print(f"  curl_cffi could not start ({ex}), using plain requests", flush=True)
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-GB,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+    })
+    if proxies:
+        s.proxies.update(proxies)
+    return s, "requests (plain)"
+
+
+SESSION, CLIENT_NAME = make_session()
 
 
 def dump(url, text):
@@ -276,20 +311,45 @@ def dump(url, text):
 
 
 def get(url, tries=3):
+    """Fetch a page, returning its HTML or None. A 403 (the site refusing us) is never retried, and once
+    several refusals happen in a row with no success all further fetching stops for this run."""
+    if BLOCK["tripped"]:
+        return None
     for i in range(tries):
         try:
             r = SESSION.get(url, timeout=30)
-            if r.status_code == 200:
+            code = r.status_code
+            if code == 200:
+                BLOCK["ok"] += 1
+                BLOCK["streak"] = 0
                 dump(url, r.text)
                 time.sleep(REQUEST_PAUSE)
                 return r.text
-            log(f"  HTTP {r.status_code} for {url}")
-            if r.status_code in (404, 410):
+            log(f"  HTTP {code} for {url}")
+            if code in (404, 410):
                 return None
-        except requests.RequestException as e:
+            if code in (401, 403):
+                BLOCK["n403"] += 1
+                BLOCK["streak"] += 1
+                if BLOCK["ok"] == 0 and BLOCK["streak"] >= BLOCK_AFTER:
+                    BLOCK["tripped"] = True
+                    log("  the website keeps refusing this runner (HTTP 403): stopping all fetching for this run")
+                return None
+        except Exception as e:
             log(f"  request error for {url}: {e}")
         time.sleep(1.5 * (i + 1))
     return None
+
+
+def check_site(day):
+    """Quick test at the start of a run: can we load a racecard index page at all?
+    False means the site is refusing us (HTTP 403 on the test pages) and the run should stop."""
+    for url in (f"{BASE}/racecards/{fmt_date(day)}", f"{BASE}/racecards"):
+        if get(url):
+            return True
+    if BLOCK["ok"] == 0 and BLOCK["n403"] >= 2:
+        BLOCK["tripped"] = True
+    return not BLOCK["tripped"]
 
 
 LINK_RE = re.compile(
@@ -1230,6 +1290,8 @@ def recheck_places(rows, now, limit=150):
         for r in group:
             res = results.get((norm(r["course"]), r["time"]))
             if res is None:
+                if BLOCK["tripped"]:
+                    continue                              # the site refused us: say nothing about the page
                 if now > race_off(day, r["time"]) + dt.timedelta(days=21):
                     r["rules_v"] = PLACE_RULES_V          # page long gone: keep what we had
                     if r.get("status") == "NON-RUNNER" and not r.get("nr_note"):
@@ -1256,10 +1318,14 @@ def fetch_results_for(day, needed):
     for (ncourse, hhmm), course in needed.items():
         ck = (day.isoformat(), ncourse, hhmm)
         if ck not in _RES_CACHE:
+            if BLOCK["tripped"]:
+                continue                                  # do not cache a miss caused by a block
             url = f"{BASE}/raceresults/{fmt_date(day)}/{course.replace(' ', '-')}/{hhmm}"
             html = get(url)
+            if not html and BLOCK["tripped"]:
+                continue
             _RES_CACHE[ck] = parse_result(html) if html else None
-        if _RES_CACHE[ck] is not None:
+        if _RES_CACHE.get(ck) is not None:
             out[(ncourse, hhmm)] = _RES_CACHE[ck]
     return out
 
@@ -1282,6 +1348,8 @@ def settle_all(rows, now, warnings):
         for r in due:
             res = results.get((norm(r["course"]), r["time"]))
             if res is None:
+                if BLOCK["tripped"]:
+                    continue                              # the site refused us: never give up on a bet for that
                 if now > race_off(day, r["time"]) + dt.timedelta(hours=48):
                     r["status"] = "NO_RESULT"
                 continue
@@ -1689,7 +1757,7 @@ def settle_log_races(races, now):
             continue
         res = results.get((date, norm(course), hhmm))
         if res is None or len(res[0]) < 2 or not any(e["pos"] is not None or e["dec"] for e in res[0]):
-            if now > off + dt.timedelta(hours=48):
+            if now > off + dt.timedelta(hours=48) and not BLOCK["tripped"]:
                 out += [[it["key"], "", "", "", "", "", "", "", "NO_RESULT", iso] for it in items]
             continue
         entries, handicap = res
@@ -1992,7 +2060,7 @@ def guide_rows():
     R("MODEL_CALIBRATION", "A report card for the model's percentages: did horses rated at 20% win about 20% of the time? Does the model beat the market?", "Fills in as results arrive. Updated on the late run each night.")
     R("WEIGHTS", "How much each factor counts in the model, and (after 300+ races) what the data suggests instead.", "Shows whether the model's settings should change.")
     R("TARGET_DAY", "Which day the latest run was working on, and when.", "After the last race of the day it moves on to tomorrow.")
-    R("DASHBOARD", "A health check of the latest run: how many races and runners were found, how many results were settled, warnings and the euro profit so far.", "Unhide this first if something looks wrong.")
+    R("DASHBOARD", "A health check of the latest run: how many races and runners were found, how many results were settled, warnings and the euro profit so far. If the website refuses the run (HTTP 403) it says SITE BLOCKED here and nothing else in the sheet is changed.", "Unhide this first if something looks wrong.")
     R("RUN_LOG", "One row for every run of the program, with a status.", "Shows whether runs are happening and whether any failed.")
 
     H("4. THE SCOREBOARD COLUMNS (RACE_BEST_SUMMARY and TRACKER_SUMMARY)")
@@ -2046,7 +2114,7 @@ def guide_rows():
     R("confidence", "The share of runners in the race that have at least 2 previous runs.", "Low confidence means many unraced or lightly raced horses, so the form is less reliable.")
     R("reason", "The two things pushing the model's rating of this horse up the most, for example 'form +0.23, c&d +0.07'.", "A quick 'why'. The numbers are the size of the push in the model's own units.")
     R("race_flag", "A warning: BIG-FIELD HCAP (a handicap with 16 or more runners) or MANY UNRACED (fewer than 70% of runners have 2 or more runs). Blank means no warning.", "These races are harder to predict. BETS_TO_PLACE skips them.")
-    R("status", "On bets: PENDING means the race isn't finished, SETTLED means the result is in, NON-RUNNER means the horse wasn't in the race, NO_RESULT means no result could be found after 2 days, SUPERSEDED means the model changed its pick for that race before the off (BET_TRACKER only). In RUN_LOG and DASHBOARD it describes the run itself (OK, OK WITH WARNINGS, NO RACES LEFT and so on).", "Only SETTLED bets count in the scoreboard.")
+    R("status", "On bets: PENDING means the race isn't finished, SETTLED means the result is in, NON-RUNNER means the horse wasn't in the race, NO_RESULT means no result could be found after 2 days, SUPERSEDED means the model changed its pick for that race before the off (BET_TRACKER only). In RUN_LOG and DASHBOARD it describes the run itself (OK, OK WITH WARNINGS, NO RACES LEFT, SITE BLOCKED and so on).", "Only SETTLED bets count in the scoreboard.")
     R("position", "Where the horse finished. DNF means it didn't finish (pulled up, fell and so on).", "")
     R("field_size", "How many horses actually ran.", "Decides how many places are paid.")
     R("places_paid", "How many places count for the place part of an each-way bet in that race.", "5 to 7 runners pay 2 places, so a third there does not place.")
@@ -2144,6 +2212,7 @@ def guide_rows():
 
     H("11. SETTINGS YOU CAN CHANGE (GitHub: Settings > Secrets and variables > Actions)")
     R("REGION", "all, gb or ire. Which countries to include.", "")
+    R("SCRAPE_PROXY", "Optional. A proxy address (for example http://user:pass@host:port) used for every web request. Leave empty normally.", "Only needed if the website refuses GitHub's servers even with the browser-style requests (DASHBOARD says SITE BLOCKED).")
     R("BOOKMAKERS", "The bookmakers you bet with, separated by commas, for example PaddyPower,Boylesports (the default). Write all to use the best price from every bookmaker instead.", "Your price and the night-before price use only these.")
     R("WIN_FOCUS", "1 (the default) makes BETS_TO_PLACE back only the model's top-rated horse. 0 uses the older biggest-value-edge method.", "")
     R("MAX_WIN_DEC", "The biggest decimal price allowed for BETS_TO_PLACE, tested on the best price from your bookmakers (or the market price if they are not pricing the horse). 5.0 is 4/1.", "Lower means shorter prices and more winners.")
@@ -2247,6 +2316,29 @@ def removed_runner(date, course, time_, name):
 
 
 # ----------------------------------------------------------------------------
+# Blocked-site exit: leaves every tab alone, records why, and turns the Actions run red
+# ----------------------------------------------------------------------------
+def blocked_exit(sh, now, day):
+    stamp = now.isoformat(timespec="seconds")
+    status = "SITE BLOCKED (HTTP 403 from irishracing.com)"
+    log(f"{status}: stopping before anything in the sheet is changed or settled.")
+    log(f"  HTTP client used: {CLIENT_NAME}; proxy set: {'yes' if SCRAPE_PROXY else 'no'}")
+    try:
+        write_tab(sh, "DASHBOARD", ["item", "value"], [
+            ["status", status], ["run_time", stamp], ["target_day", day.isoformat()],
+            ["http_client", CLIENT_NAME], ["proxy_set", "yes" if SCRAPE_PROXY else "no"],
+            ["refusals_this_run", BLOCK["n403"]],
+            ["what this means", "The website is refusing this runner. No bets were settled and no tabs were changed."],
+            ["what to try", "1) make sure curl_cffi is installed in the workflow; 2) set the SCRAPE_PROXY secret; "
+                            "3) run the job from a computer at home (self-hosted runner)."]])
+        append_rows(sh, "RUN_LOG", ["run_time", "target_day", "races", "runners", "bets", "status"],
+                    [[stamp, day.isoformat(), 0, 0, 0, status]])
+    except Exception as ex:
+        log(f"  could not write the blocked status to the sheet: {ex}")
+    sys.exit(1)
+
+
+# ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 def main():
@@ -2254,7 +2346,10 @@ def main():
     day = now.date() + (dt.timedelta(days=1) if now.hour >= 22 else dt.timedelta(0))
     warnings, status = [], "OK"
     log(f"Run at {now:%Y-%m-%d %H:%M} Dublin, target day {day}, region={REGION}")
+    log(f"HTTP client: {CLIENT_NAME}; proxy: {'yes' if SCRAPE_PROXY else 'no'}")
     sh = open_sheet()
+    if not check_site(day):
+        blocked_exit(sh, now, day)
     weights_status = load_weights(sh)
 
     # 1. settle old bets first so results are never lost
@@ -2449,7 +2544,9 @@ def main():
     # 6. dashboard + log
     entries_seen = sum(x["runners"] for x in races)
     fatal = True
-    if info["links"] == 0 and rolled:
+    if BLOCK["tripped"]:
+        status = "SITE BLOCKED (HTTP 403 from irishracing.com)"
+    elif info["links"] == 0 and rolled:
         status, fatal = "TOMORROW'S CARD NOT PUBLISHED YET", False
     elif info["links"] == 0:
         status = "NO RACE LINKS FOUND (site blocked or layout changed)"
@@ -2466,7 +2563,8 @@ def main():
         if warnings:
             status = "OK WITH WARNINGS"
     dash = [["status", status], ["run_time", stamp], ["target_day", day.isoformat()],
-            ["region_filter", REGION], ["meetings", len(per_meeting)], ["races", len(races)],
+            ["http_client", CLIENT_NAME], ["region_filter", REGION],
+            ["meetings", len(per_meeting)], ["races", len(races)],
             ["runners_priced", len(runners)], ["bets_today", len(bets)],
             ["new_bets_logged", new_bets], ["snapshot_rows", snap_rows],
             ["runners_with_2h_ref", n2h], ["runners_with_night_ref", nnight],
